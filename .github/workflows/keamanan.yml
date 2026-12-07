@@ -1,0 +1,126 @@
+# Leg keamanan CI: rahasia (gitleaks) + lapis L1 per ekosistem.
+# Template standar lintas-portofolio internal DL-098 (leg inti) dan DL-122 (lapis L1). Pasang ke .github/workflows/keamanan.yml.
+#
+# OpenGrep N/A bertanggal 2026-12-07: repo tanpa berkas JS/TS (DL-136). bun audit tidak dipasang: tanpa bun.lock/bun.lockb di root.
+#
+# Nama check yang dijadikan wajib di branch protection / ruleset:
+#   "keamanan / sast-rahasia-dependensi"  (= nilai `name:` pada job di bawah)
+#
+# Sengaja TANPA filter `paths` pada pull_request: check wajib harus selalu jalan,
+# karena check wajib yang tidak pernah dilaporkan menahan merge selamanya.
+# Sengaja TANPA upload SARIF ke code scanning (butuh lisensi untuk repo privat);
+# hasil ada di log job dan ringkasan JSON.
+name: ci-keamanan
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-keamanan-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GITLEAKS_VERSION: 8.30.1
+  # sha256 gitleaks_8.30.1_linux_x64.tar.gz (digest asset release GitHub).
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+
+jobs:
+  keamanan:
+    name: keamanan / sast-rahasia-dependensi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0 # rentang commit PR atau push harus tersedia untuk gitleaks
+          persist-credentials: false
+
+      # oven-sh/setup-bun v2.2.0. Bun hanya menjalankan skrip leg (tools/ci/l1); repo ini tidak memakai Bun.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.5
+
+      - name: Gitleaks (versi dipin, checksum diverifikasi, rentang commit)
+        env:
+          # Nilai event lewat env, bukan disisipkan ke skrip, supaya tidak bisa menyuntik perintah.
+          KEJADIAN: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          SEBELUM: ${{ github.event.before }}
+          SESUDAH: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 3 -o "$tmp/gitleaks.tgz" "$url"
+          echo "${GITLEAKS_SHA256}  $tmp/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$tmp/gitleaks.tgz" -C "$tmp" gitleaks
+          # Yang dipindai adalah rentang commit, bukan seluruh riwayat: PR = base..head,
+          # push = sebelum..sesudah, selain itu (push pertama, workflow_dispatch) satu commit ujung.
+          # Pindai seluruh riwayat adalah triase sekali jalan di luar workflow (lihat README).
+          if [ "$KEJADIAN" = "pull_request" ]; then
+            rentang="${PR_BASE}..${PR_HEAD}"
+          elif [ -n "$SEBELUM" ] && ! printf '%s' "$SEBELUM" | grep -Eq '^0+$'; then
+            rentang="${SEBELUM}..${SESUDAH}"
+          else
+            rentang="-1 ${SESUDAH}"
+          fi
+          # --redact: nilai rahasia tidak dicetak ke log. Tambahkan --config <berkas> bila repo punya aturan sendiri.
+          "$tmp/gitleaks" git --no-banner --redact --verbose --log-opts="$rentang" .
+
+      # --- Lapis L1 per ekosistem (DL-122): OSV-Scanner, zizmor, actionlint, hadolint, ShellCheck.
+      # Ekosistem dideteksi dari `git ls-files` oleh jalankan-l1.ts. Biner dipin dan diverifikasi sha256
+      # (alat-l1.pin.json); cache hanya mempercepat, `scan` tidak pernah mengunduh.
+      # actions/cache v6.1.0.
+      - name: Cache biner alat L1
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/ci-keamanan
+          key: ci-keamanan-l1-${{ runner.os }}-${{ hashFiles('tools/ci/l1/alat-l1.pin.json') }}
+
+      # Selain sha256, OSV-Scanner diverifikasi provenance SLSA-nya (slsa-verifier terpin)
+      # Butuh jaringan ke layanan Sigstore (TUF dan Rekor); gagal = langkah gagal (exit 2).
+      - name: Pasang alat L1 terpin (checksum dan tanda tangan/provenance diverifikasi)
+        run: bun tools/ci/l1/pasang-alat-l1.ts pasang semua
+
+      # Bandit (hash PyPI) dan PHPStan (phar bertanda tangan GPG) hanya bila repo berekosistem Python atau PHP.
+      # Runner GitHub-hosted sudah memuat python3 dan php; template tidak memasang keduanya.
+      - name: Pasang Bandit dan PHPStan terpin (hanya bila ada berkas Python atau PHP)
+        run: |
+          set -euo pipefail
+          # `-z` (path dipisah NUL, tidak dikutip) agar path non-ASCII tetap cocok, seperti runner L1 (`git ls-files -z`).
+          # mapfile dari process substitution (bukan `| grep -q`) agar `pipefail` tidak terkena SIGPIPE.
+          mapfile -d '' berkas_py < <(git ls-files -z -- '*.py')
+          mapfile -d '' berkas_php < <(git ls-files -z -- '*.php')
+          if [ "${#berkas_py[@]}" -gt 0 ]; then bun tools/ci/l1/pasang-bandit-phpstan.ts pasang bandit; fi
+          if [ "${#berkas_php[@]}" -gt 0 ]; then bun tools/ci/l1/pasang-bandit-phpstan.ts pasang phpstan; fi
+
+      - name: Ambil basis data OSV bertanggal (hanya ekosistem repo ini)
+        run: |
+          set -euo pipefail
+          # Nama berkas lockfile yang didukung OSV-Scanner (samakan dengan osv-basis-data.ts). `-z`/`-zE`: path NUL-terminated, tanpa kutipan.
+          mapfile -d '' kunci < <(git ls-files -z | grep -zE '(^|/)(bun\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|composer\.lock|uv\.lock|poetry\.lock|pubspec\.lock|gradle\.lockfile|Cargo\.lock|go\.mod|Gemfile\.lock)$|(^|/)requirements[^/]*\.txt$' || true)
+          if [ "${#kunci[@]}" -gt 0 ]; then
+            bun tools/ci/l1/osv-basis-data.ts ambil --ke "$RUNNER_TEMP/osv-db" --dari-lockfile "${kunci[@]}"
+          else
+            echo "Tidak ada lockfile yang didukung OSV-Scanner; basis data OSV tidak diambil."
+          fi
+
+      - name: "L1 per ekosistem (gerbang: pemblokir baru di luar baseline, OSV kritis atau tinggi berperbaikan)"
+        run: bun tools/ci/l1/jalankan-l1.ts scan --osv-db "$RUNNER_TEMP/osv-db" --keluaran "$RUNNER_TEMP/l1"
+
+      # Bukti run (standar aturan 21): versi, sha256 biner, waktu, jumlah temuan per tingkat, tanggal snapshot OSV.
+      - name: Ringkasan bukti L1
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/l1/ringkasan-l1.json" ]; then
+            { echo '### Ringkasan L1'; echo '```json'; cat "$RUNNER_TEMP/l1/ringkasan-l1.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
