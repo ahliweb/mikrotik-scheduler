@@ -45,7 +45,7 @@ jobs:
       # oven-sh/setup-bun v2.2.0. Bun hanya menjalankan skrip leg (tools/ci/l1); repo ini tidak memakai Bun.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
 
       - name: Gitleaks (versi dipin, checksum diverifikasi, rentang commit)
         env:
